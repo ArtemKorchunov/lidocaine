@@ -10,13 +10,6 @@ LOG=/tmp/lidocaine-watchdog.log
 # The running watchdog re-reads its stop time from here every check, so
 # "lidocaine set-hours" can change the limit of a session that is already on.
 DEADLINE_FILE=/tmp/lidocaine-deadline
-# A running session rests (sleep allowed, Mac put to sleep) when the lid is
-# closed, phone access is off and no agent has worked for IDLE_MINUTES. Opening
-# the lid wakes it back up. This file holds when the current rest started.
-REST_FILE=/tmp/lidocaine-resting
-IDLE_SINCE_FILE=/tmp/lidocaine-idle-since
-AGENTS_FILE=/tmp/lidocaine-agents
-WAIT_TASK_FILE=/tmp/lidocaine-wait-task
 HEAVY_SINCE_FILE=/tmp/lidocaine-heavy-since
 # What the agents did during the last session, written when it stops; the app
 # shows it once you are back ("lidocaine report" prints it).
@@ -402,7 +395,7 @@ cleanup() {
   priv /usr/bin/pmset -a disablesleep 0
   [ -n "$ORIG_PM_BATT" ] && priv /usr/bin/pmset -b powermode "$ORIG_PM_BATT"
   [ -n "$ORIG_PM_AC" ] && priv /usr/bin/pmset -c powermode "$ORIG_PM_AC"
-  rm -f "$PIDFILE" "$DEADLINE_FILE" "$REST_FILE" "$IDLE_SINCE_FILE" "$AGENTS_FILE" "$WAIT_TASK_FILE" "$HEAVY_SINCE_FILE"
+  rm -f "$PIDFILE" "$DEADLINE_FILE" "$HEAVY_SINCE_FILE"
   log "normal sleep restored ($STOP_REASON)"
   write_report "$STOP_REASON"
   if [ "$STOP_PHONE" = 1 ] && remote_pid >/dev/null; then
@@ -699,8 +692,7 @@ run_watchdog() {
   fi
   echo "$deadline" > "$DEADLINE_FILE"
   is_root && chmod 666 "$DEADLINE_FILE"
-  rm -f "$IDLE_SINCE_FILE" "$HEAVY_SINCE_FILE" "$REST_FILE"
-  local idle_since=0 busy wait_task resting=0
+  rm -f "$HEAVY_SINCE_FILE"
 
   log "lidocaine ON (power=$(power_source), battery=$(batt_percent)%, temp=$(batt_temp)°C, thermal=$(thermal_pressure), limit=${HOURS}h, min-battery=${MIN_BATTERY}%, max-temp=${MAX_BATT_TEMP}°C, low-power=$LOW_POWER)"
   [ -t 1 ] && echo "You can close the lid now. Ctrl+C here, or 'lidocaine off' from any terminal, restores normal sleep."
@@ -716,42 +708,8 @@ run_watchdog() {
     if [ "$deadline" -gt 0 ] && [ "$now" -ge "$deadline" ]; then
       STOP_REASON="time limit reached"; SLEEP_AFTER=1; STOP_PHONE=1; exit 0
     fi
-    # Awake while an agent works, phone access is on, or the lid is open.
-    # Otherwise, after IDLE_MINUTES of quiet, rest: allow sleep and sleep now,
-    # unless a scheduled task is due before the time limit (then stay up for it).
-    busy=$(agents_busy)
-    echo "${busy:-0}" > "$AGENTS_FILE"
-    if [ "${busy:-0}" -gt 0 ] || remote_pid >/dev/null || ! lid_closed; then
-      idle_since=0
-      rm -f "$WAIT_TASK_FILE"
-      if [ "$resting" = 1 ]; then
-        resting=0
-        rm -f "$REST_FILE"
-        SESSION_START=$now
-        log "awake again (lid=$(lid_state), agents=${busy:-0})"
-      fi
-    elif [ "$resting" = 0 ]; then
-      if [ "$idle_since" = 0 ]; then
-        idle_since=$now
-      elif [ $((now - idle_since)) -ge $((IDLE_MINUTES * 60)) ]; then
-        wait_task=$(next_scheduled_run "$deadline")
-        if [ -n "$wait_task" ]; then
-          echo "$wait_task" > "$WAIT_TASK_FILE"
-        else
-          resting=1
-          idle_since=0
-          echo "$now" > "$REST_FILE"
-          is_root && chmod 644 "$REST_FILE"
-          write_report "nothing running"
-          SESSION_START=""
-          priv /usr/bin/pmset -a disablesleep 0
-          log "resting: lid closed, no agent working for ${IDLE_MINUTES} min, no phone access. Sleeping; opening the lid wakes it"
-          priv /usr/bin/pmset sleepnow >/dev/null
-        fi
-      fi
-    fi
-    echo "$idle_since" > "$IDLE_SINCE_FILE"
-    if [ "$resting" = 0 ] && [ "$(sleep_disabled)" != 1 ]; then
+    # On means awake: keep sleep disabled until the session stops.
+    if [ "$(sleep_disabled)" != 1 ]; then
       priv /usr/bin/pmset -a disablesleep 1
     fi
     beat=$((beat + INTERVAL))
@@ -1110,11 +1068,6 @@ cmd_status() {
   sd=$(sleep_disabled)
   if pid=$(running_pid); then
     echo "Session:          running (pid $pid)"
-    if [ -s "$REST_FILE" ]; then
-      echo "Resting:          since $(date -r "$(cat "$REST_FILE")" '+%H:%M'), nothing was running. Opening the lid wakes it."
-    else
-      echo "Agents working:   $(cat "$AGENTS_FILE" 2>/dev/null || echo 0) (rests $IDLE_MINUTES min after the last one, with the lid closed and phone access off)"
-    fi
     f=$(session_deadline)
     case "$f" in 0) echo "Stops:            no time limit" ;;
       ''|*[!0-9]*) echo "Stops:            not known" ;;
@@ -1164,11 +1117,6 @@ cmd_state() {
     echo "deadline=$(session_deadline)"
     [ -f "$DEADLINE_FILE" ] || echo "deadline_fixed=1"
     echo "started=$(session_start)"
-    echo "idle_minutes=$IDLE_MINUTES"
-    echo "idle_since=$(cat "$IDLE_SINCE_FILE" 2>/dev/null)"
-    echo "agents=$(cat "$AGENTS_FILE" 2>/dev/null || echo 0)"
-    [ -s "$WAIT_TASK_FILE" ] && echo "wait_task=$(cat "$WAIT_TASK_FILE")"
-    [ -s "$REST_FILE" ] && echo "resting_since=$(cat "$REST_FILE")"
   else
     echo "running=0"
     echo "last_stop=$(tail -n 30 "$LOG" 2>/dev/null | sed -n 's/^[0-9-]* \([0-9][0-9]:[0-9][0-9]\):[0-9][0-9] normal sleep restored (\(.*\))$/\1|\2/p' | tail -1)"
@@ -1241,7 +1189,7 @@ case "${1:-}" in
   next-task) t=$(next_scheduled_run "${2:-0}"); [ -n "$t" ] && date -r "$t" "+%F %H:%M" || echo "none" ;;
   report) cmd_report "${2:-}" "${3:-}" ;;
   until-done)
-    echo "Always on now: the Mac rests when the lid is closed, no agent has worked for $IDLE_MINUTES minutes and phone access is off; opening the lid wakes it." ;;
+    echo "Removed: while Lidocaine is on, the Mac stays awake until you turn it off (or a time, battery or heat limit stops it)." ;;
   -h|--help|help|"") usage ;;
   *) echo "Unknown command: $1" >&2; usage; exit 2 ;;
 esac; exit

@@ -784,28 +784,10 @@ struct PanelView: View {
             return "On battery, sleeps near \(stop.formatted(date: .omitted, time: .shortened)) at \(app.state["min_battery"] ?? "20")%."
         }
         if app.isRunning {
-            let n = Int(app.state["agents"] ?? "") ?? 0
-            if let r = TimeInterval(app.state["resting_since"] ?? "") {
-                let at = Date(timeIntervalSince1970: r).formatted(date: .omitted, time: .shortened)
-                return "Resting since \(at): nothing was running. Awake again now the lid is open."
+            if let end = app.deadline {
+                return "Awake until \(end.formatted(date: .omitted, time: .shortened)). Safe to close the lid."
             }
-            if app.remoteOn {
-                return n > 0 ? "\(n) agent\(n == 1 ? "" : "s") working. Phone access keeps it awake. Safe to close the lid."
-                             : "Phone access keeps it awake, so your phone can start work. Safe to close the lid."
-            }
-            if n > 0 {
-                return "\(n) agent\(n == 1 ? "" : "s") working, stays awake. Safe to close the lid."
-            }
-            if let t = TimeInterval(app.state["wait_task"] ?? "") {
-                let at = Date(timeIntervalSince1970: t).formatted(date: .omitted, time: .shortened)
-                return "Nothing running. Stays up for the scheduled task at \(at)."
-            }
-            if let s = TimeInterval(app.state["idle_since"] ?? ""), s > 0,
-               let m = Double(app.state["idle_minutes"] ?? "5") {
-                let at = Date(timeIntervalSince1970: s + m * 60)
-                return "Nothing running. Rests at \(at.formatted(date: .omitted, time: .shortened)) unless an agent starts."
-            }
-            return "Rests when the lid is closed and nothing is running. Opening the lid wakes it."
+            return "Awake until you turn it off. Safe to close the lid."
         }
         if let last = app.state["last_stop"], !last.isEmpty {
             let parts = last.split(separator: "|", maxSplits: 1).map(String.init)
